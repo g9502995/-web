@@ -1,13 +1,4 @@
-let map;
-let homeMarker;
-let alertMarker;
-let alertCircle;
-let truckMarkers = {};
-let pollingIntervalId;
-let alertCooldowns = {};
-let geocodeCache = {};
-
-// 用戶設置
+// === STATE & CONFIG ===
 let userConfig = {
   userId: "",
   homeCoords: [24.659710035666908, 121.82424418663483],
@@ -18,69 +9,184 @@ let userConfig = {
   isLinked: false
 };
 
-// 管理員設置 (系統級別)
-let adminConfig = {
-  channelToken: "",
-  channelSecret: ""
-};
-
-// UI Elements
+// === DOM ELEMENTS ===
+const mapEl = document.getElementById('map');
 const statusDot = document.getElementById('statusDot');
 const statusText = document.getElementById('statusText');
-const myUserId = document.getElementById('myUserId');
-const myUserIdInput = document.getElementById('myUserIdInput');
+
+const gpsBtn = document.getElementById('gpsBtn');
+const centerAlertBtn = document.getElementById('centerAlertBtn');
+const mapStyleBtn = document.getElementById('mapStyleBtn');
+const settingsBtn = document.getElementById('settingsBtn');
+const settingsModal = document.getElementById('settingsModal');
+const closeSettingsBtn = document.getElementById('closeSettingsBtn');
+
 const alertLatInput = document.getElementById('alertLat');
 const alertLngInput = document.getElementById('alertLng');
+const homeLatInput = document.getElementById('homeLat');
+const homeLngInput = document.getElementById('homeLng');
+const setAlertHereBtn = document.getElementById('setAlertHereBtn');
+const setHomeHereBtn = document.getElementById('setHomeHereBtn');
+const alertAddressInput = document.getElementById('alertAddressInput');
+const homeAddressInput = document.getElementById('homeAddressInput');
+const searchAlertAddressBtn = document.getElementById('searchAlertAddressBtn');
+const searchHomeAddressBtn = document.getElementById('searchHomeAddressBtn');
+const alertCoordInput = document.getElementById('alertCoordInput');
+const homeCoordInput = document.getElementById('homeCoordInput');
+const applyAlertCoordBtn = document.getElementById('applyAlertCoordBtn');
+const applyHomeCoordBtn = document.getElementById('applyHomeCoordBtn');
 const alertRadiusInput = document.getElementById('alertRadius');
+const alertRadiusSlider = document.getElementById('alertRadiusSlider');
+const alertRadiusVal = document.getElementById('alertRadiusVal');
 const alertAfterTimeInput = document.getElementById('alertAfterTime');
 const streetFilterInput = document.getElementById('streetFilter');
-const bindLineBotBtn = document.getElementById('bindLineBotBtn');
-const requestNotificationBtn = document.getElementById('requestNotificationBtn');
-const testAlarmBtn = document.getElementById('testAlarmBtn');
-const enableVoice = document.getElementById('enableVoice');
-const enableSound = document.getElementById('enableSound');
-const alertList = document.getElementById('alertList');
-const truckCount = document.getElementById('truckCount');
-const truckTableBody = document.getElementById('truckTableBody');
-const alertSound = document.getElementById('alertSound');
-const lineChannelTokenInput = document.getElementById('lineChannelToken');
-const lineChannelSecretInput = document.getElementById('lineChannelSecret');
-const saveAdminBtn = document.getElementById('saveAdminBtn');
-const testLineMapBtn = document.getElementById('testLineMapBtn');
+const myUserIdInput = document.getElementById('myUserIdInput');
 
-// Initialize App
+const testLineMapBtn = document.getElementById('testLineMapBtn');
+const testEtaBtn = document.getElementById('testEtaBtn');
+const alertList = document.getElementById('alertList');
+
+const truckCarousel = document.getElementById('truckCarousel');
+
+// === GLOBALS ===
+let map;
+let currentTileLayer;
+let currentMapStyle = localStorage.getItem('mapStyle') || 'dark';
+let selectedPlate = null;
+let lastTruckCount = 0;
+let alertMarker;   // the point trucks are measured against (what used to be misleadingly called homeMarker)
+let homeMarker;    // reference-only marker for where you actually live, separate from the alert point
+let alertCircle;
+let truckMarkers = {};
+let truckHistory = {}; // { plate: [{ distance, time }, ...] } — rolling window, oldest first, mirrors server.js
+const FETCH_INTERVAL = 10000;
+
+const MAP_STYLES = {
+  dark: {
+    label: '深色雷達',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    maxZoom: 19,
+    darkClass: true
+  },
+  light: {
+    label: '標準街道',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    maxZoom: 19,
+    darkClass: false
+  },
+  satellite: {
+    label: '衛星影像',
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    attribution: '&copy; Esri',
+    maxZoom: 19,
+    darkClass: false
+  }
+};
+const MAP_STYLE_ORDER = ['dark', 'light', 'satellite'];
+
+// Same anti-jitter trend logic as server.js's updateTruckTrend — kept in sync so the UI
+// badge ("已進入範圍" vs "監控中") matches what actually triggers the LINE alert server-side,
+// instead of flagging every truck that merely isn't retreating.
+const TREND_WINDOW = 3;
+const MIN_APPROACH_DROP_M = 15;
+const MIN_LEAVE_RISE_M = 15;
+const MAX_PLAUSIBLE_SPEED_MPS = 15;
+
+function updateTruckTrend(history, key, distance, nowMs) {
+  if (!history[key]) history[key] = [];
+  const samples = history[key];
+
+  if (samples.length > 0) {
+    const prev = samples[samples.length - 1];
+    const dt = (nowMs - prev.time) / 1000;
+    if (dt > 0 && Math.abs(prev.distance - distance) / dt > MAX_PLAUSIBLE_SPEED_MPS) {
+      history[key] = [{ distance, time: nowMs }];
+      return { isApproaching: false, isLeaving: false, etaMsg: '' };
+    }
+  }
+
+  samples.push({ distance, time: nowMs });
+  if (samples.length > TREND_WINDOW) samples.shift();
+
+  if (samples.length < TREND_WINDOW) return { isApproaching: false, isLeaving: false, etaMsg: '' };
+
+  const oldest = samples[0];
+  const newest = samples[samples.length - 1];
+  const timeDiffSec = (newest.time - oldest.time) / 1000;
+  if (timeDiffSec <= 0) return { isApproaching: false, isLeaving: false, etaMsg: '' };
+
+  const distDiff = oldest.distance - newest.distance;
+  const speed = distDiff / timeDiffSec;
+  const isLeaving = distDiff <= -MIN_LEAVE_RISE_M;
+  const isApproaching = !isLeaving && distDiff >= MIN_APPROACH_DROP_M && speed > 0.3;
+
+  let etaMsg = '行駛中';
+  if (isApproaching) {
+    const etaMin = Math.ceil((newest.distance / speed) / 60);
+    etaMsg = `預計 ${etaMin} 分鐘抵達`;
+  }
+
+  return { isApproaching, isLeaving, etaMsg };
+}
+
+// === INIT ===
 document.addEventListener('DOMContentLoaded', () => {
   loadSavedSettings();
   initMap();
   setupEventListeners();
-  requestNotificationPermission(true);
-  startPolling();
+  fetchTruckData();
+  setInterval(fetchTruckData, FETCH_INTERVAL);
 });
 
-// Load saved settings from localStorage
+// === SETTINGS & MODAL ===
 function loadSavedSettings() {
-  // User settings
-  const savedUserId = localStorage.getItem('myUserId');
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlUid = urlParams.get('uid');
+
+  if (urlUid) {
+    userConfig.userId = urlUid;
+    localStorage.setItem('myUserId', urlUid);
+    myUserIdInput.value = urlUid;
+    window.history.replaceState({}, document.title, window.location.pathname);
+    setTimeout(() => bindToLineBot(urlUid), 500);
+  } else {
+    const savedUserId = localStorage.getItem('myUserId');
+    if (savedUserId) {
+      userConfig.userId = savedUserId;
+      myUserIdInput.value = savedUserId;
+    }
+  }
+
   const savedAlertLat = localStorage.getItem('alertLat');
   const savedAlertLng = localStorage.getItem('alertLng');
+  const savedHomeLat = localStorage.getItem('homeLat');
+  const savedHomeLng = localStorage.getItem('homeLng');
   const savedRadius = localStorage.getItem('alertRadius');
   const savedAfterTime = localStorage.getItem('alertAfterTime');
   const savedStreet = localStorage.getItem('streetFilter');
-  const savedLinked = localStorage.getItem('isLinked');
 
-  if (savedUserId) {
-    userConfig.userId = savedUserId;
-    myUserId.value = savedUserId;
-    myUserIdInput.value = savedUserId;
-  }
   if (savedAlertLat && savedAlertLng) {
     userConfig.alertCoords = [parseFloat(savedAlertLat), parseFloat(savedAlertLng)];
-    alertLatInput.value = savedAlertLat;
-    alertLngInput.value = savedAlertLng;
   }
+  alertLatInput.value = userConfig.alertCoords[0];
+  alertLngInput.value = userConfig.alertCoords[1];
+
+  if (savedHomeLat && savedHomeLng) {
+    userConfig.homeCoords = [parseFloat(savedHomeLat), parseFloat(savedHomeLng)];
+  } else {
+    // No home set yet — default it to the alert point so the marker has somewhere sane to sit
+    // until the user explicitly sets a home location.
+    userConfig.homeCoords = [...userConfig.alertCoords];
+  }
+  homeLatInput.value = userConfig.homeCoords[0];
+  homeLngInput.value = userConfig.homeCoords[1];
   if (savedRadius) {
     userConfig.alertRadius = parseInt(savedRadius, 10);
     alertRadiusInput.value = savedRadius;
+    alertRadiusSlider.value = savedRadius;
+    alertRadiusVal.textContent = savedRadius;
   }
   if (savedAfterTime) {
     userConfig.alertAfterTime = savedAfterTime;
@@ -90,566 +196,555 @@ function loadSavedSettings() {
     userConfig.streetFilter = savedStreet;
     streetFilterInput.value = savedStreet;
   }
-  if (savedLinked === 'true') {
-    userConfig.isLinked = true;
-    updateBindStatus();
-  }
-
-  // Admin settings
-  const savedToken = localStorage.getItem('lineChannelToken');
-  const savedSecret = localStorage.getItem('lineChannelSecret');
-  if (savedToken) {
-    adminConfig.channelToken = savedToken;
-    lineChannelTokenInput.value = savedToken;
-  }
-  if (savedSecret) {
-    adminConfig.channelSecret = savedSecret;
-    lineChannelSecretInput.value = savedSecret;
-  }
 }
 
-// Setup Event Listeners
-function setupEventListeners() {
-  bindLineBotBtn.addEventListener('click', bindToLineBot);
-  saveAdminBtn.addEventListener('click', saveAdminSettings);
-  requestNotificationBtn.addEventListener('click', () => requestNotificationPermission(false));
-  testAlarmBtn.addEventListener('click', triggerTestAlarm);
-  testLineMapBtn.addEventListener('click', testLineMapAlert);
+function saveUserSettings() {
+  userConfig.alertCoords = [parseFloat(alertLatInput.value), parseFloat(alertLngInput.value)];
+  userConfig.homeCoords = [parseFloat(homeLatInput.value), parseFloat(homeLngInput.value)];
+  userConfig.alertRadius = parseInt(alertRadiusInput.value, 10);
+  userConfig.alertAfterTime = alertAfterTimeInput.value;
+  userConfig.streetFilter = streetFilterInput.value.trim();
 
-  // Save settings when input changes
-  alertLatInput.addEventListener('change', saveUserSettings);
-  alertLngInput.addEventListener('change', saveUserSettings);
-  alertRadiusInput.addEventListener('change', saveUserSettings);
+  localStorage.setItem('alertLat', userConfig.alertCoords[0]);
+  localStorage.setItem('alertLng', userConfig.alertCoords[1]);
+  localStorage.setItem('homeLat', userConfig.homeCoords[0]);
+  localStorage.setItem('homeLng', userConfig.homeCoords[1]);
+  localStorage.setItem('alertRadius', userConfig.alertRadius);
+  localStorage.setItem('alertAfterTime', userConfig.alertAfterTime);
+  localStorage.setItem('streetFilter', userConfig.streetFilter);
+
+  updateMapCircle();
+  bindToLineBot(); // update backend config silently
+  vibrate(20);
+}
+
+function setupEventListeners() {
+  settingsBtn.addEventListener('click', () => {
+    settingsModal.classList.add('show');
+    vibrate(30);
+  });
+  
+  closeSettingsBtn.addEventListener('click', () => {
+    settingsModal.classList.remove('show');
+    vibrate(30);
+  });
+
+  settingsModal.addEventListener('click', (e) => {
+    if (e.target === settingsModal) {
+      settingsModal.classList.remove('show');
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && settingsModal.classList.contains('show')) {
+      settingsModal.classList.remove('show');
+    }
+  });
+
+  gpsBtn.addEventListener('click', () => locateMe('alert'));
+  centerAlertBtn.addEventListener('click', () => {
+    vibrate(20);
+    selectedPlate = null;
+    map.flyTo(userConfig.alertCoords, 16, { duration: 0.6 });
+  });
+  mapStyleBtn.addEventListener('click', () => {
+    vibrate(20);
+    cycleMapStyle();
+  });
+  setAlertHereBtn.addEventListener('click', () => locateMe('alert'));
+  setHomeHereBtn.addEventListener('click', () => locateMe('home'));
+
+  searchAlertAddressBtn.addEventListener('click', () => searchAddress('alert'));
+  searchHomeAddressBtn.addEventListener('click', () => searchAddress('home'));
+  alertAddressInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); searchAddress('alert'); } });
+  homeAddressInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); searchAddress('home'); } });
+
+  applyAlertCoordBtn.addEventListener('click', () => applyCoordInput('alert'));
+  applyHomeCoordBtn.addEventListener('click', () => applyCoordInput('home'));
+  alertCoordInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); applyCoordInput('alert'); } });
+  homeCoordInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); applyCoordInput('home'); } });
+
+  alertRadiusSlider.addEventListener('input', (e) => {
+    alertRadiusVal.textContent = e.target.value;
+    alertRadiusInput.value = e.target.value;
+    if (alertCircle) alertCircle.setRadius(parseInt(e.target.value, 10));
+  });
+
+  alertRadiusSlider.addEventListener('change', saveUserSettings);
   alertAfterTimeInput.addEventListener('change', saveUserSettings);
   streetFilterInput.addEventListener('change', saveUserSettings);
-  myUserIdInput.addEventListener('change', saveUserSettings);
+
+  testLineMapBtn.addEventListener('click', () => { vibrate(50); testLineMapAlert(); });
+  testEtaBtn.addEventListener('click', () => { vibrate(50); testEtaSimulation(); });
 }
 
-// Save user settings
-function saveUserSettings() {
-  const lat = parseFloat(alertLatInput.value);
-  const lng = parseFloat(alertLngInput.value);
-  const radius = parseInt(alertRadiusInput.value, 10);
-  const afterTime = alertAfterTimeInput.value;
-  const street = streetFilterInput.value.trim();
-  const userId = myUserIdInput.value.trim();
-
-  if (isNaN(lat) || isNaN(lng) || isNaN(radius)) {
-    addLog('參數無效，請檢查輸入內容！', 'info');
-    return;
-  }
-
-  userConfig.alertCoords = [lat, lng];
-  userConfig.alertRadius = radius;
-  userConfig.alertAfterTime = afterTime;
-  userConfig.streetFilter = street;
-  if (userId) userConfig.userId = userId;
-
-  localStorage.setItem('alertLat', lat);
-  localStorage.setItem('alertLng', lng);
-  localStorage.setItem('alertRadius', radius);
-  localStorage.setItem('alertAfterTime', afterTime);
-  localStorage.setItem('streetFilter', street);
-  if (userId) localStorage.setItem('myUserId', userId);
-
-  // Update map
-  alertMarker.setLatLng([lat, lng]);
-  alertCircle.setLatLng([lat, lng]);
-  alertCircle.setRadius(radius);
-  map.setView([lat, lng], 14);
-
-  addLog('✓ 設置已自動保存', 'info');
+// === HAPTICS ===
+function vibrate(pattern) {
+  if ('vibrate' in navigator) navigator.vibrate(pattern);
 }
 
-// Bind user to LINE Bot
-async function bindToLineBot() {
-  const userId = myUserIdInput.value.trim();
+// === GPS LOCATE ===
+// target: 'alert' sets the point trucks are measured against, 'home' just sets the
+// reference marker for where you actually live — they're independent on purpose.
+function locateMe(target = 'alert') {
+  vibrate(50);
+  if (!navigator.geolocation) { alert('您的裝置不支援 GPS 定位'); return; }
 
-  if (!userId) {
-    addLog('請先輸入你的 LINE User ID！', 'info');
-    return;
-  }
+  const originalHtml = gpsBtn.innerHTML;
+  gpsBtn.innerHTML = '<div class="radar-spinner" style="width:20px;height:20px;margin:0;border-width:2px;"></div>';
 
-  if (!adminConfig.channelToken || !adminConfig.channelSecret) {
-    addLog('❌ 系統尚未配置 LINE Bot。請先讓管理員設置。', 'near');
-    return;
-  }
-
-  try {
-    // Save user config
-    userConfig.userId = userId;
-    saveUserSettings();
-
-    // Send binding request to server
-    const response = await fetch('/api/bind-user', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: userId,
-        config: {
-          alertLat: userConfig.alertCoords[0],
-          alertLng: userConfig.alertCoords[1],
-          alertRadius: userConfig.alertRadius,
-          alertAfterTime: userConfig.alertAfterTime,
-          streetFilter: userConfig.streetFilter
-        }
-      })
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error || 'Binding failed');
-    }
-
-    userConfig.isLinked = true;
-    localStorage.setItem('isLinked', 'true');
-    updateBindStatus();
-    addLog('✓ 已成功綁定到 LINE！你現在會收到警報通知。', 'info');
-  } catch (error) {
-    console.error('Error binding to LINE:', error);
-    addLog(`❌ 綁定失敗: ${error.message}`, 'near');
-  }
-}
-
-// Update bind status UI
-function updateBindStatus() {
-  if (userConfig.isLinked) {
-    bindLineBotBtn.textContent = '✓ 已綁定到 LINE';
-    bindLineBotBtn.disabled = true;
-    bindLineBotBtn.style.opacity = '0.6';
-  }
-}
-
-// Save admin settings
-async function saveAdminSettings() {
-  const token = lineChannelTokenInput.value.trim();
-  const secret = lineChannelSecretInput.value.trim();
-
-  if (!token || !secret) {
-    addLog('請填入 Channel Access Token 和 Channel Secret！', 'info');
-    return;
-  }
-
-  try {
-    const response = await fetch('/api/admin-config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        channelAccessToken: token,
-        channelSecret: secret
-      })
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error || 'Save failed');
-    }
-
-    adminConfig.channelToken = token;
-    adminConfig.channelSecret = secret;
-
-    localStorage.setItem('lineChannelToken', token);
-    localStorage.setItem('lineChannelSecret', secret);
-
-    addLog('✓ 管理員設置已保存！系統現在可以發送 LINE 警報。', 'info');
-  } catch (error) {
-    console.error('Error saving admin config:', error);
-    addLog(`❌ 保存失敗: ${error.message}`, 'near');
-  }
-}
-
-// Initialize Leaflet Map
-function initMap() {
-  map = L.map('map').setView(userConfig.alertCoords, 14);
-
-  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-    subdomains: 'abcd',
-    maxZoom: 20
-  }).addTo(map);
-
-  // Alert marker
-  const alertIcon = L.divIcon({
-    html: `<div style="background-color: #d946ef; width: 14px; height: 14px; border-radius: 50%; border: 2px solid white; box-shadow: 0 0 10px #d946ef;"></div>`,
-    className: 'custom-alert-icon',
-    iconSize: [14, 14]
-  });
-
-  alertMarker = L.marker(userConfig.alertCoords, { icon: alertIcon }).addTo(map);
-  alertMarker.bindPopup('<b>我的警報點</b>');
-
-  // Circle indicating alert radius
-  alertCircle = L.circle(userConfig.alertCoords, {
-    color: '#d946ef',
-    fillColor: '#d946ef',
-    fillOpacity: 0.1,
-    radius: userConfig.alertRadius,
-    weight: 1.5
-  }).addTo(map);
-
-  // Map click to update coordinates
-  map.on('click', (e) => {
-    const { lat, lng } = e.latlng;
-    const mode = document.querySelector('input[name="clickMode"]:checked').value;
-
-    if (mode === 'alertPoint') {
-      alertLatInput.value = lat.toFixed(7);
-      alertLngInput.value = lng.toFixed(7);
-      saveUserSettings();
-      addLog(`警報點已更新：${lat.toFixed(6)}, ${lng.toFixed(6)}`, 'info');
-    }
-  });
-}
-
-// Calculate Haversine Distance (in meters)
-function getDistance(lat1, lon1, lat2, lon2) {
-  const R = 6371e3;
-  const phi1 = lat1 * Math.PI / 180;
-  const phi2 = lat2 * Math.PI / 180;
-  const deltaPhi = (lat2 - lat1) * Math.PI / 180;
-  const deltaLambda = (lon2 - lon1) * Math.PI / 180;
-
-  const a = Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
-            Math.cos(phi1) * Math.cos(phi2) *
-            Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-
-  return R * c;
-}
-
-// Browser notifications
-function requestNotificationPermission(quiet = false) {
-  if (!('Notification' in window)) {
-    if (!quiet) alert('您的瀏覽器不支援通知功能！');
-    return;
-  }
-
-  if (Notification.permission === 'default') {
-    Notification.requestPermission().then(permission => {
-      if (permission === 'granted' && !quiet) {
-        addLog('已啟用瀏覽器通知權限！', 'info');
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      const lat = pos.coords.latitude, lng = pos.coords.longitude;
+      if (target === 'home') {
+        homeLatInput.value = lat.toFixed(7);
+        homeLngInput.value = lng.toFixed(7);
+        addLog(`🏠 住家位置已更新！`);
+      } else {
+        alertLatInput.value = lat.toFixed(7);
+        alertLngInput.value = lng.toFixed(7);
+        addLog(`📍 警報點已更新！`);
       }
-    });
+      saveUserSettings();
+      map.setView([lat, lng], 16);
+      gpsBtn.innerHTML = originalHtml;
+      vibrate([100, 50, 100]);
+    },
+    (err) => {
+      console.error(err);
+      alert('無法取得您的位置，請確認是否開啟定位權限。');
+      gpsBtn.innerHTML = originalHtml;
+      vibrate([300]);
+    },
+    { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+  );
+}
+
+// === ADDRESS SEARCH (geocoding) ===
+// target: 'alert' sets the point trucks are measured against, 'home' just sets the
+// reference marker for where you actually live.
+async function searchAddress(target = 'alert') {
+  const input = target === 'home' ? homeAddressInput : alertAddressInput;
+  const btn = target === 'home' ? searchHomeAddressBtn : searchAlertAddressBtn;
+  const query = input.value.trim();
+  if (!query) return;
+
+  vibrate(30);
+  const originalText = btn.textContent;
+  btn.textContent = '搜尋中...';
+  btn.disabled = true;
+
+  try {
+    const res = await fetch(`/api/geocode?q=${encodeURIComponent(query)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '查詢失敗');
+
+    const approxNote = data.approximate ? '（只找到路名，門牌號碼沒精準匹配，可拖曳地圖上的標記微調）' : '';
+    if (target === 'home') {
+      homeLatInput.value = data.lat.toFixed(7);
+      homeLngInput.value = data.lng.toFixed(7);
+      addLog(`🏠 住家位置已設定為：${data.displayName}${approxNote}`);
+    } else {
+      alertLatInput.value = data.lat.toFixed(7);
+      alertLngInput.value = data.lng.toFixed(7);
+      addLog(`📍 警報點已設定為：${data.displayName}${approxNote}`);
+    }
+    saveUserSettings();
+    map.setView([data.lat, data.lng], 16);
+    vibrate([100, 50, 100]);
+  } catch (err) {
+    alert('地址查詢失敗：' + err.message);
+    vibrate([300]);
+  } finally {
+    btn.textContent = originalText;
+    btn.disabled = false;
   }
 }
 
-// Trigger browser notification
-function showNotification(title, body) {
-  if ('Notification' in window && Notification.permission === 'granted') {
-    new Notification(title, {
-      body: body,
-      icon: 'https://images.unsplash.com/photo-1532996122724-e3c354a0b15b?auto=format&fit=crop&q=80&w=128'
-    });
-  }
-}
+// === MANUAL COORDINATE INPUT ===
+// For pasting coordinates copied straight out of Google Maps (right-click a spot ->
+// the "lat, lng" numbers at the top of the context menu), no geocoding involved at all.
+function applyCoordInput(target = 'alert') {
+  const input = target === 'home' ? homeCoordInput : alertCoordInput;
+  const raw = input.value.trim();
+  if (!raw) return;
 
-// Trigger speech synthesis
-function speak(text) {
-  if (enableVoice.checked && 'speechSynthesis' in window) {
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'zh-TW';
-    speechSynthesis.speak(utterance);
-  }
-}
-
-// Trigger play sound
-function playSound() {
-  if (enableSound.checked) {
-    alertSound.currentTime = 0;
-    alertSound.play().catch(e => console.log('Audio playback prevented:', e));
-  }
-}
-
-// Log message
-function addLog(message, type = 'info') {
-  const emptyLog = alertList.querySelector('.empty-log');
-  if (emptyLog) {
-    alertList.innerHTML = '';
-  }
-
-  const now = new Date();
-  const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-
-  const logItem = document.createElement('div');
-  logItem.className = `alert-item ${type}`;
-  logItem.innerHTML = `
-    <span class="alert-time">${timeStr}</span>
-    <span class="alert-msg">${message}</span>
-  `;
-
-  alertList.insertBefore(logItem, alertList.firstChild);
-
-  if (alertList.children.length > 50) {
-    alertList.removeChild(alertList.lastChild);
-  }
-}
-
-// Test alarm
-function triggerTestAlarm() {
-  playSound();
-  speak('警報測試成功，本系統隨時為您監控附近的垃圾車。');
-  showNotification('警報測試', '垃圾車追蹤系統正常運作！');
-  addLog('✓ 觸發警報測試', 'info');
-
-  // Also send test alert to LINE if linked
-  if (userConfig.isLinked && userConfig.userId) {
-    sendLineAlert(userConfig.userId, '🚛 [測試警報] 垃圾車追蹤系統正常運作！');
-  }
-}
-
-// Test LINE alert with map
-function testLineMapAlert() {
-  if (!userConfig.isLinked) {
-    addLog('❌ 請先綁定到 LINE！', 'info');
+  const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+  if (parts.length !== 2) {
+    alert('格式錯誤，請貼上「緯度, 經度」，例如：24.7841892, 121.7610684');
     return;
   }
 
-  // Use alert point coordinates as test location
-  const testLat = userConfig.alertCoords[0];
-  const testLng = userConfig.alertCoords[1];
-
-  playSound();
-  showNotification('垃圾車測試警報', '模擬垃圾車已到達，含地圖圖片');
-  addLog('✓ 已發送模擬垃圾車警報到 LINE（含地圖）', 'info');
-
-  // Send alert with map to LINE
-  sendLineAlert(userConfig.userId, '🚛 [模擬測試] 垃圾車 (TEST-001)\n距離200公尺', testLat, testLng);
-}
-
-// Start polling loop
-function startPolling() {
-  if (pollingIntervalId) {
-    clearInterval(pollingIntervalId);
+  const lat = parseFloat(parts[0]);
+  const lng = parseFloat(parts[1]);
+  if (isNaN(lat) || isNaN(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    alert('座標數值不對，請確認格式是「緯度, 經度」');
+    return;
   }
 
-  fetchData();
-  pollingIntervalId = setInterval(fetchData, 10000);
-}
-
-// Fetch truck data
-async function fetchData() {
-  updateStatus('active', '資料更新中...');
-  try {
-    const response = await fetch('/api/garbage-trucks');
-    if (!response.ok) {
-      let errMsg = `伺服器傳回錯誤 ${response.status}`;
-      try {
-        const errJson = await response.json();
-        if (errJson && errJson.details) {
-          errMsg += ` (${errJson.details})`;
-        }
-      } catch (e) {}
-      throw new Error(errMsg);
-    }
-    const data = await response.json();
-
-    if (data.status && data.result) {
-      processTruckData(data.result);
-      updateStatus('active', `最後更新: ${new Date().toLocaleTimeString()}`);
-    } else {
-      throw new Error('無效的資料格式');
-    }
-  } catch (error) {
-    console.error(error);
-    updateStatus('error', `更新失敗: ${error.message}`);
-    addLog(`連線異常: ${error.message}`, 'near');
+  vibrate(30);
+  if (target === 'home') {
+    homeLatInput.value = lat.toFixed(7);
+    homeLngInput.value = lng.toFixed(7);
+    addLog(`🏠 住家位置已設定為座標：${lat}, ${lng}`);
+  } else {
+    alertLatInput.value = lat.toFixed(7);
+    alertLngInput.value = lng.toFixed(7);
+    addLog(`📍 警報點已設定為座標：${lat}, ${lng}`);
   }
+  saveUserSettings();
+  map.setView([lat, lng], 16);
+  vibrate([100, 50, 100]);
 }
 
-// Update status bar
-function updateStatus(status, text) {
-  statusDot.className = `pulse-dot ${status}`;
-  statusText.textContent = text;
+// === MAP SETUP ===
+function applyMapStyle(styleKey, showNotice = false) {
+  const key = MAP_STYLES[styleKey] ? styleKey : 'dark';
+  const cfg = MAP_STYLES[key];
+  currentMapStyle = key;
+  localStorage.setItem('mapStyle', key);
+
+  if (currentTileLayer) {
+    map.removeLayer(currentTileLayer);
+  }
+  currentTileLayer = L.tileLayer(cfg.url, {
+    maxZoom: cfg.maxZoom,
+    attribution: cfg.attribution
+  }).addTo(map);
+
+  mapEl.classList.toggle('map-dark', !!cfg.darkClass);
+  if (showNotice) showMapToast(`地圖樣式：${cfg.label}`);
 }
 
-// Process truck data
-function processTruckData(trucks) {
-  truckCount.textContent = trucks.length;
-  truckTableBody.innerHTML = '';
+function cycleMapStyle() {
+  const idx = MAP_STYLE_ORDER.indexOf(currentMapStyle);
+  const next = MAP_STYLE_ORDER[(idx + 1) % MAP_STYLE_ORDER.length];
+  applyMapStyle(next, true);
+}
 
-  const activePlates = new Set();
+let toastTimer = null;
+function showMapToast(text) {
+  let toast = document.getElementById('mapStyleToast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'mapStyleToast';
+    toast.className = 'map-style-toast';
+    document.body.appendChild(toast);
+  }
+  toast.textContent = text;
+  toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove('show'), 1800);
+}
 
-  trucks.forEach(car => {
-    const plate = car.Car_Number;
-    const style = car.Car_Style || '垃圾車';
-    const time = car.Log_DTime;
-    const lat = parseFloat(car.Log_GISY);
-    const lng = parseFloat(car.Log_GISX);
-    const direct = car.Log_Direct || '';
+function initMap() {
+  map = L.map('map', { zoomControl: false }).setView(userConfig.alertCoords, 15);
 
-    if (isNaN(lat) || isNaN(lng)) return;
+  // OpenStreetMap (with CSS dark radar filter) / Standard / Esri Satellite — no API key required
+  applyMapStyle(currentMapStyle, false);
 
-    activePlates.add(plate);
-
-    const distAlertPoint = Math.round(getDistance(userConfig.alertCoords[0], userConfig.alertCoords[1], lat, lng));
-
-    checkAlertRules(plate, style, distAlertPoint, lat, lng);
-    updateTruckMarker(plate, style, lat, lng, distAlertPoint, direct, time);
-
-    const row = document.createElement('tr');
-    const isNear = distAlertPoint <= userConfig.alertRadius;
-    row.innerHTML = `
-      <td><b>${plate}</b></td>
-      <td>${style}</td>
-      <td>${time.split(' ')[1] || time}</td>
-      <td>${distAlertPoint}m</td>
-      <td>
-        <span class="status-badge ${isNear ? 'in-range' : 'far'}">
-          ${isNear ? '準備抵達' : '未達範圍'}
-        </span>
-      </td>
-    `;
-    truckTableBody.appendChild(row);
+  const alertIcon = L.divIcon({
+    className: 'custom-div-icon',
+    html: '<div style="background-color: #3b82f6; width: 14px; height: 14px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 15px rgba(59,130,246,0.9);"></div>',
+    iconSize: [14, 14],
+    iconAnchor: [7, 7]
   });
 
-  // Remove old markers
-  Object.keys(truckMarkers).forEach(plate => {
+  const homeIcon = L.divIcon({
+    className: 'custom-div-icon',
+    html: '<div style="font-size: 18px; filter: drop-shadow(0 0 6px rgba(255,255,255,0.6));">🏠</div>',
+    iconSize: [22, 22],
+    iconAnchor: [11, 11]
+  });
+
+  alertMarker = L.marker(userConfig.alertCoords, { icon: alertIcon, draggable: true }).addTo(map);
+  alertMarker.bindTooltip('警報點（垃圾車靠近這裡才會通知）', { permanent: false, direction: 'top' });
+
+  homeMarker = L.marker(userConfig.homeCoords, { icon: homeIcon, draggable: true }).addTo(map);
+  homeMarker.bindTooltip('住家位置（僅供參考標示）', { permanent: false, direction: 'top' });
+
+  alertCircle = L.circle(userConfig.alertCoords, {
+    radius: userConfig.alertRadius,
+    color: '#3b82f6',
+    fillColor: '#3b82f6',
+    fillOpacity: 0.12,
+    weight: 1.5,
+    dashArray: '6, 6'
+  }).addTo(map);
+
+  alertMarker.on('dragend', function (e) {
+    const latlng = e.target.getLatLng();
+    alertLatInput.value = latlng.lat.toFixed(7);
+    alertLngInput.value = latlng.lng.toFixed(7);
+    saveUserSettings();
+  });
+
+  homeMarker.on('dragend', function (e) {
+    const latlng = e.target.getLatLng();
+    homeLatInput.value = latlng.lat.toFixed(7);
+    homeLngInput.value = latlng.lng.toFixed(7);
+    saveUserSettings();
+  });
+}
+
+function updateMapCircle() {
+  if (alertMarker && alertCircle) {
+    const lat = parseFloat(alertLatInput.value);
+    const lng = parseFloat(alertLngInput.value);
+    const r = parseInt(alertRadiusInput.value, 10);
+    alertMarker.setLatLng([lat, lng]);
+    alertCircle.setLatLng([lat, lng]);
+    alertCircle.setRadius(r);
+  }
+  if (homeMarker) {
+    const hLat = parseFloat(homeLatInput.value);
+    const hLng = parseFloat(homeLngInput.value);
+    if (!isNaN(hLat) && !isNaN(hLng)) homeMarker.setLatLng([hLat, hLng]);
+  }
+}
+
+// === DATA FETCHING & CAROUSEL ===
+async function fetchTruckData() {
+  try {
+    const res = await fetch('/api/garbage-trucks');
+    if (!res.ok) throw new Error('API request failed');
+    const data = await res.json();
+    const trucks = data.result || [];
+    updateTrucks(trucks);
+    setStatus('active');
+  } catch (error) {
+    console.error('Fetch error:', error);
+    setStatus('error');
+  }
+}
+
+function formatDistance(meters) {
+  if (meters >= 1000) return `${(meters / 1000).toFixed(2)} km`;
+  return `${Math.round(meters)}m`;
+}
+
+function focusTruck(plate, lat, lng) {
+  selectedPlate = plate;
+  vibrate(15);
+  map.flyTo([lat, lng], 16, { duration: 0.6 });
+  if (truckMarkers[plate]) {
+    truckMarkers[plate].openTooltip();
+  }
+  document.querySelectorAll('.truck-card[data-plate]').forEach(el => {
+    el.classList.toggle('selected', el.dataset.plate === plate);
+  });
+}
+
+function updateTrucks(data) {
+  const validTrucks = (data || [])
+    .map(truck => {
+      const lat = parseFloat(truck.Log_GISY);
+      const lng = parseFloat(truck.Log_GISX);
+      if (isNaN(lat) || isNaN(lng)) return null;
+      const distance = getDistance(userConfig.alertCoords[0], userConfig.alertCoords[1], lat, lng);
+      return {
+        plate: truck.Car_Number,
+        style: truck.Car_Style || '垃圾車',
+        lat,
+        lng,
+        time: truck.Log_DTime || '',
+        distance
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.distance - b.distance);
+
+  lastTruckCount = validTrucks.length;
+
+  // Remove markers for trucks no longer present
+  const activePlates = new Set(validTrucks.map(t => t.plate));
+  for (const plate in truckMarkers) {
     if (!activePlates.has(plate)) {
       map.removeLayer(truckMarkers[plate]);
       delete truckMarkers[plate];
     }
-  });
-}
-
-// Get street name
-async function getStreetName(lat, lng) {
-  const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
-  if (geocodeCache[cacheKey]) {
-    return geocodeCache[cacheKey];
   }
-  try {
-    const response = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`, {
-      headers: { 'Accept-Language': 'zh-TW' }
-    });
-    if (!response.ok) return '';
-    const data = await response.json();
-    const street = data.address ? (data.address.road || data.address.suburb || data.address.neighbourhood || '') : '';
-    geocodeCache[cacheKey] = street;
-    return street;
-  } catch (error) {
-    console.error('Geocoding error:', error);
-    return '';
+
+  if (validTrucks.length === 0) {
+    truckCarousel.innerHTML = `
+      <div class="truck-card glass-panel empty-state" style="margin:auto;">
+        <p>目前附近無垃圾車行駛</p>
+      </div>`;
+    return;
   }
-}
 
-// Check alert rules
-async function checkAlertRules(plate, style, distance, lat, lng) {
-  if (distance <= userConfig.alertRadius) {
-    // Time check
-    if (userConfig.alertAfterTime) {
-      const nowTime = new Date();
-      const [afterHour, afterMin] = userConfig.alertAfterTime.split(':').map(Number);
-      const targetTime = new Date();
-      targetTime.setHours(afterHour, afterMin, 0, 0);
+  const prevScrollLeft = truckCarousel.scrollLeft;
+  const nowMs = Date.now();
+  let html = '';
 
-      if (nowTime < targetTime) return;
-    }
+  validTrucks.forEach(truck => {
+    const { plate, style, lat, lng, time, distance } = truck;
 
-    // Street filter
-    let roadInfo = '';
-    if (userConfig.streetFilter) {
-      const streetName = await getStreetName(lat, lng);
-      if (!streetName || !streetName.includes(userConfig.streetFilter)) return;
-      roadInfo = `在 ${streetName} `;
-    }
+    // ETA & Direction tracking — same rolling-window trend logic as server.js, so the
+    // badge shown here matches what actually triggers (or doesn't trigger) the LINE alert.
+    const { isApproaching, isLeaving, etaMsg: trendEtaMsg } = updateTruckTrend(truckHistory, plate, distance, nowMs);
+    const etaMsg = trendEtaMsg || (isLeaving ? '正在駛離' : '行駛中');
+    let statusLabel = '監控中';
 
-    const now = Date.now();
-    const lastAlert = alertCooldowns[plate] || 0;
-    const threeMinutes = 3 * 60 * 1000;
+    let progress = Math.min(100, Math.max(0, (userConfig.alertRadius / Math.max(distance, 1)) * 100));
+    if (distance <= userConfig.alertRadius) progress = 100;
 
-    if (now - lastAlert > threeMinutes) {
-      alertCooldowns[plate] = now;
+    // "Danger" (about to alert) requires a confirmed approach, not merely "hasn't retreated" —
+    // idling or wandering nearby no longer lights this up.
+    const isDanger = distance <= userConfig.alertRadius && isApproaching;
+    const badgeClass = isLeaving ? 'safe' : (isDanger ? 'danger' : (isApproaching ? 'approaching' : 'safe'));
 
-      const message = `${style} (${plate}) ${roadInfo}距離您只有 ${distance} 公尺，請準備出門倒垃圾！`;
+    if (isLeaving) statusLabel = '已駛離';
+    else if (isDanger) statusLabel = '已進入範圍';
+    else if (isApproaching) statusLabel = '靠近中';
 
-      playSound();
-      speak(`注意，車牌 ${plate} 的 ${style} 已經抵達 ${userConfig.streetFilter || '附近'}，距離您只有 ${distance} 公尺！`);
-      showNotification('垃圾車靠近警報！', message);
-      addLog(message, 'near');
+    const cardClasses = `truck-card glass-panel${selectedPlate === plate ? ' selected' : ''}`;
+    const cardStyle = isDanger
+      ? 'border-color: var(--danger); box-shadow: 0 0 20px var(--danger-glow);'
+      : (isLeaving ? 'opacity: 0.65;' : '');
 
-      // Send to LINE if linked
-      if (userConfig.isLinked && userConfig.userId) {
-        sendLineAlert(userConfig.userId, `🚛 ${message}`, lat, lng);
-      }
-    }
-  }
-}
-
-// Send alert to LINE
-async function sendLineAlert(userId, message, lat, lng) {
-  console.log(`Sending LINE alert to ${userId}: ${message}`);
-  try {
-    const response = await fetch('/api/send-alert', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, message, lat, lng })
-    });
-
-    if (!response.ok) {
-      const error = await response.json();
-      console.error('Alert send failed:', error);
-      addLog(`❌ 發送 LINE 警報失敗: ${error.error}`, 'near');
-      return;
-    }
-
-    console.log('✓ Alert sent successfully');
-  } catch (error) {
-    console.error('Failed to send LINE alert:', error);
-    addLog(`❌ 發送 LINE 警報異常: ${error.message}`, 'near');
-  }
-}
-
-// Update truck marker
-function updateTruckMarker(plate, style, lat, lng, distAlertPoint, direct, time) {
-  const isNear = distAlertPoint <= userConfig.alertRadius;
-  const iconColor = isNear ? '#ef4444' : '#10b981';
-  const truckIcon = L.divIcon({
-    html: `
-      <div style="
-        background-color: ${iconColor};
-        width: 16px;
-        height: 16px;
-        border-radius: 50%;
-        border: 2px solid white;
-        box-shadow: 0 0 10px ${iconColor};
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        color: white;
-        font-size: 9px;
-        font-weight: bold;
-      ">🚚</div>`,
-    className: 'custom-truck-icon',
-    iconSize: [18, 18]
-  });
-
-  if (truckMarkers[plate]) {
-    truckMarkers[plate].setLatLng([lat, lng]);
-    truckMarkers[plate].setIcon(truckIcon);
-  } else {
-    const marker = L.marker([lat, lng], { icon: truckIcon }).addTo(map);
-    marker.bindPopup(`
-      <div style="font-family: var(--font-family); color: #000;">
-        <h3 style="margin:0 0 5px 0; font-size:14px; border-bottom:1px solid #ccc; padding-bottom:5px;">${style}</h3>
-        <b>車牌號碼:</b> ${plate}<br>
-        <b>距離:</b> ${distAlertPoint} m<br>
-        <b>行進方向:</b> ${direct || '未知'}<br>
-        <b>上報時間:</b> ${time}
+    // Build Card
+    html += `
+      <div class="${cardClasses}" data-plate="${plate}" data-lat="${lat}" data-lng="${lng}" style="${cardStyle}">
+        <div class="truck-header">
+          <span class="truck-plate">${plate}</span>
+          <span class="truck-badge ${badgeClass}">${statusLabel}</span>
+        </div>
+        <div class="truck-info">
+          <span class="truck-time">📍 ${etaMsg}</span>
+          <span class="truck-time">🕒 更新於 ${time.split(' ')[1] || time}</span>
+        </div>
+        <div class="distance-text" style="color: ${isDanger ? 'var(--danger)' : (isApproaching ? '#93c5fd' : 'var(--text-secondary)')}">${formatDistance(distance)}</div>
+        <div class="distance-bar-container">
+          <div class="distance-bar" style="width: ${progress}%; ${isDanger ? 'background: var(--danger);' : (isLeaving ? 'background: var(--text-muted);' : '')}"></div>
+        </div>
       </div>
-    `);
-    truckMarkers[plate] = marker;
+    `;
+
+    // Update or create map marker in-place (avoids flickering & preserves open tooltips)
+    const iconColor = isLeaving ? '#64748b' : (isDanger ? '#ef4444' : (isApproaching ? '#3b82f6' : '#cbd5e1'));
+    const truckIcon = L.divIcon({
+      className: 'custom-truck-icon',
+      html: `<div style="font-size: 20px; filter: drop-shadow(0 0 6px ${iconColor});">🚛</div>`,
+      iconSize: [24, 24],
+      iconAnchor: [12, 12]
+    });
+    const tooltipHtml = `<b>${plate}</b> (${statusLabel})<br>距離: ${formatDistance(distance)}`;
+
+    if (truckMarkers[plate]) {
+      truckMarkers[plate].setLatLng([lat, lng]);
+      truckMarkers[plate].setIcon(truckIcon);
+      truckMarkers[plate].setTooltipContent(tooltipHtml);
+    } else {
+      const marker = L.marker([lat, lng], { icon: truckIcon }).addTo(map);
+      marker.bindTooltip(tooltipHtml, { direction: 'top' });
+      marker.on('click', () => focusTruck(plate, lat, lng));
+      truckMarkers[plate] = marker;
+    }
+
+    if (isDanger) addLog(`${style} (${plate}) 距離您 ${Math.round(distance)} 公尺，已進入警報範圍`, 'near');
+  });
+
+  truckCarousel.innerHTML = html;
+  truckCarousel.scrollLeft = prevScrollLeft;
+
+  // Bind click-to-focus on cards
+  truckCarousel.querySelectorAll('.truck-card[data-plate]').forEach(card => {
+    card.addEventListener('click', () => {
+      focusTruck(card.dataset.plate, parseFloat(card.dataset.lat), parseFloat(card.dataset.lng));
+    });
+  });
+}
+
+// === UTILS ===
+function getDistance(lat1, lon1, lat2, lon2) {
+  const R = 6371e3;
+  const φ1 = lat1 * Math.PI/180, φ2 = lat2 * Math.PI/180;
+  const Δφ = (lat2-lat1) * Math.PI/180, Δλ = (lon2-lon1) * Math.PI/180;
+  const a = Math.sin(Δφ/2) * Math.sin(Δφ/2) + Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ/2) * Math.sin(Δλ/2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R * c;
+}
+
+function setStatus(status) {
+  statusDot.className = `pulse-dot ${status}`;
+  if (status === 'active') {
+    statusText.textContent = `掃描中 · ${lastTruckCount} 輛`;
+    setTimeout(() => {
+      if (statusDot.classList.contains('active')) {
+        statusDot.className = 'pulse-dot idle';
+        statusText.textContent = `監控中 · ${lastTruckCount} 輛`;
+      }
+    }, 2000);
+  } else if (status === 'error') {
+    statusText.textContent = '連線失敗';
   }
 }
 
-// Toggle admin panel
-function toggleAdminPanel() {
-  const panel = document.getElementById('adminPanel');
-  const toggle = document.getElementById('adminToggle');
-  if (panel.style.display === 'none') {
-    panel.style.display = 'block';
-    toggle.textContent = '▲';
-  } else {
-    panel.style.display = 'none';
-    toggle.textContent = '▼';
+function addLog(msg, type = 'info') {
+  const empty = alertList.querySelector('.empty-log');
+  if (empty) empty.remove();
+  
+  const div = document.createElement('div');
+  div.className = `alert-item ${type}`;
+  const time = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+  div.innerHTML = `<span class="alert-time">${time}</span> <span>${msg}</span>`;
+  
+  alertList.insertBefore(div, alertList.firstChild);
+  if (alertList.children.length > 50) alertList.removeChild(alertList.lastChild);
+}
+
+// === LINE BINDING ===
+async function bindToLineBot(autoUserId) {
+  const userId = autoUserId || myUserIdInput.value.trim();
+  if (!userId) return;
+  try {
+    userConfig.userId = userId;
+    await fetch('/api/bind-user', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId, config: { alertLat: userConfig.alertCoords[0], alertLng: userConfig.alertCoords[1], homeLat: userConfig.homeCoords[0], homeLng: userConfig.homeCoords[1], alertRadius: userConfig.alertRadius, alertAfterTime: userConfig.alertAfterTime, streetFilter: userConfig.streetFilter }})
+    });
+  } catch (err) { console.error('Bind err:', err); }
+}
+
+async function testLineMapAlert() {
+  const userId = myUserIdInput.value.trim();
+  if (!userId) return alert('缺少 LINE ID，請重新透過 LINE 點擊專屬連結進入。');
+  const lat = alertLatInput.value, lng = alertLngInput.value;
+  try {
+    const res = await fetch('/api/test-line-map', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId, lat, lng })
+    });
+    if (res.ok) addLog('✓ 已傳送測試地圖至您的 LINE', 'info');
+    else throw new Error(await res.text());
+  } catch (err) {
+    alert('發送失敗: ' + err.message);
   }
+}
+
+async function testEtaSimulation() {
+  const userId = myUserIdInput.value.trim();
+  if (!userId) return alert('缺少 LINE ID，請重新透過 LINE 點擊專屬連結進入。');
+  
+  testEtaBtn.disabled = true;
+  const originalHtml = testEtaBtn.innerHTML;
+  testEtaBtn.innerHTML = '模擬啟動中...請看 LINE (10秒後抵達)';
+  
+  const lat = alertLatInput.value, lng = alertLngInput.value;
+  try {
+    const res = await fetch('/api/test-eta-simulation', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId, lat, lng })
+    });
+    if (res.ok) addLog('✓ 已啟動模擬垃圾車，將於 10 秒後發送 ETA 警報至 LINE', 'info');
+    else throw new Error(await res.text());
+  } catch (err) {
+    alert('啟動失敗: ' + err.message);
+  }
+
+  setTimeout(() => {
+    testEtaBtn.disabled = false;
+    testEtaBtn.innerHTML = originalHtml;
+  }, 11000);
 }

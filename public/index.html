@@ -2,193 +2,142 @@
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>垃圾車即時追蹤與警報系統</title>
-  <!-- Google Fonts -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;800&family=Noto+Sans+TC:wght@300;400;700&display=swap" rel="stylesheet">
-  <!-- Leaflet Map CSS -->
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
-  <!-- Custom Styling -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>垃圾車雷達指揮中心</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <div class="app-container">
-    <header class="app-header">
-      <div class="logo-area">
-        <div class="logo-icon">🚛</div>
-        <div>
-          <h1>垃圾車即時追蹤警報</h1>
-          <p class="subtitle">個人警報設置系統</p>
-        </div>
+  <!-- Full Screen Map -->
+  <div id="map" class="map-dark"></div>
+
+  <!-- Floating Header / Status Bar -->
+  <header class="glass-header">
+    <div class="logo">
+      <div class="radar-icon">
+        <div class="radar-pulse"></div>
+        📡
       </div>
-      <div class="status-indicator">
-        <span class="pulse-dot idle" id="statusDot"></span>
-        <span class="status-text" id="statusText">系統初始化中...</span>
+      <div class="titles">
+        <h1>Garbage Radar</h1>
+        <span class="subtitle">即時監控中心</span>
       </div>
-    </header>
+    </div>
+    <div class="status-indicator">
+      <div id="statusDot" class="pulse-dot idle"></div>
+      <span id="statusText" class="status-text">連線中...</span>
+    </div>
+  </header>
 
-    <div class="main-layout">
-      <!-- Sidebar / Settings -->
-      <aside class="sidebar">
+  <!-- Floating Controls (FABs) -->
+  <div class="fab-container">
+    <button id="gpsBtn" class="fab-btn" title="用 GPS 更新警報點">
+      <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polygon points="3 11 22 2 13 21 11 13 3 11"></polygon></svg>
+    </button>
+    <button id="centerAlertBtn" class="fab-btn fab-secondary" title="回到警報點">
+      <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><circle cx="12" cy="12" r="8"></circle><line x1="12" y1="2" x2="12" y2="4"></line><line x1="12" y1="20" x2="12" y2="22"></line><line x1="2" y1="12" x2="4" y2="12"></line><line x1="20" y1="12" x2="22" y2="12"></line></svg>
+    </button>
+    <button id="mapStyleBtn" class="fab-btn fab-secondary" title="切換地圖樣式（深色 / 標準 / 衛星）">
+      <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
+    </button>
+    <button id="settingsBtn" class="fab-btn fab-secondary" title="開啟設定">
+      <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+    </button>
+  </div>
 
-        <!-- 我的 User ID & LINE 綁定 -->
-        <section class="card user-id-card">
-          <h2>我的設置</h2>
-          <div class="form-group">
-            <label for="myUserId">我的 LINE User ID</label>
-            <input type="text" id="myUserId" placeholder="U開頭的長字符串" readonly style="background-color: #f0f0f0; cursor: not-allowed;">
-            <small style="color: var(--text-muted); margin-top: 0.25rem;">或手動輸入:</small>
-            <input type="text" id="myUserIdInput" placeholder="手動輸入你的 User ID">
-          </div>
-        </section>
-
-        <!-- 用戶警報設置 -->
-        <section class="card settings-card">
-          <h2>我的警報設置</h2>
-          <!-- Map Click Mode Selector -->
-          <div class="form-group">
-            <label>地圖點擊設定目標</label>
-            <div class="radio-group" style="display: flex; gap: 1rem; margin-top: 0.25rem;">
-              <label style="display: flex; align-items: center; gap: 0.25rem; font-size: 0.85rem; cursor: pointer;">
-                <input type="radio" name="clickMode" value="alertPoint" checked> 警報點
-              </label>
-              <label style="display: flex; align-items: center; gap: 0.25rem; font-size: 0.85rem; cursor: pointer;">
-                <input type="radio" name="clickMode" value="home"> 住家
-              </label>
-            </div>
-          </div>
-
-          <!-- Alert Point Coordinates -->
-          <div class="form-row">
-            <div class="form-group">
-              <label for="alertLat">警報點緯度</label>
-              <input type="number" id="alertLat" step="any" value="24.659710035666908">
-            </div>
-            <div class="form-group">
-              <label for="alertLng">警報點經度</label>
-              <input type="number" id="alertLng" step="any" value="121.82424418663483">
-            </div>
-          </div>
-
-          <!-- Radius -->
-          <div class="form-group">
-            <label for="alertRadius">警報範圍半徑 (公尺)</label>
-            <input type="number" id="alertRadius" value="200" min="50" max="2000">
-          </div>
-
-          <!-- Time Filter -->
-          <div class="form-group">
-            <label for="alertAfterTime">在此時間後提醒</label>
-            <input type="time" id="alertAfterTime" value="00:00">
-          </div>
-
-          <!-- Street Filter -->
-          <div class="form-group">
-            <label for="streetFilter">指定路段/街名 (選填)</label>
-            <input type="text" id="streetFilter" placeholder="例如：礁溪路">
-          </div>
-
-          <!-- 綁定到 LINE 按鈕 -->
-          <button id="bindLineBotBtn" class="btn btn-primary">綁定到 LINE 並開始接收警報</button>
-        </section>
-
-        <!-- 通知控制 -->
-        <section class="card notification-card">
-          <h2>本地警報設置</h2>
-          <div class="btn-group">
-            <button id="requestNotificationBtn" class="btn btn-outline">啟用瀏覽器通知</button>
-            <button id="testAlarmBtn" class="btn btn-outline">測試本地警報</button>
-            <button id="testLineMapBtn" class="btn btn-outline">模擬垃圾車警報（含地圖）</button>
-          </div>
-          <div class="toggle-group">
-            <label class="switch-container">
-              <input type="checkbox" id="enableVoice" checked>
-              <span class="switch-slider"></span>
-              開啟語音播報
-            </label>
-            <label class="switch-container">
-              <input type="checkbox" id="enableSound" checked>
-              <span class="switch-slider"></span>
-              開啟警報音效
-            </label>
-          </div>
-        </section>
-
-        <!-- 警報記錄 -->
-        <section class="card log-card">
-          <h2>系統訊息</h2>
-          <div class="alert-list" id="alertList">
-            <div class="empty-log">尚無系統訊息</div>
-          </div>
-        </section>
-
-        <!-- 管理員設置 (折叠) -->
-        <section class="card admin-card">
-          <h2>
-            <span onclick="toggleAdminPanel()" style="cursor: pointer;">
-              ⚙️ 管理員設置
-              <span id="adminToggle">▼</span>
-            </span>
-          </h2>
-          <div id="adminPanel" style="display: none; margin-top: 1rem;">
-            <div class="form-group">
-              <label for="lineChannelToken">Channel Access Token</label>
-              <input type="password" id="lineChannelToken" placeholder="輸入你的 Channel Access Token">
-            </div>
-            <div class="form-group">
-              <label for="lineChannelSecret">Channel Secret</label>
-              <input type="password" id="lineChannelSecret" placeholder="輸入你的 Channel Secret">
-            </div>
-            <button id="saveAdminBtn" class="btn btn-primary">保存管理員設置</button>
-            <div style="margin-top: 1rem; font-size: 0.8rem; color: var(--text-muted);">
-              <p>只需設置一次。系統會向已綁定的用戶廣播警報。</p>
-            </div>
-          </div>
-        </section>
-
-      </aside>
-
-      <!-- Map & Truck List -->
-      <main class="content-area">
-        <!-- Interactive Map -->
-        <section class="card map-card">
-          <div id="map"></div>
-        </section>
-
-        <!-- Active Trucks Grid -->
-        <section class="card list-card">
-          <h2>垃圾車即時狀態 (<span id="truckCount">0</span>)</h2>
-          <div class="table-container">
-            <table>
-              <thead>
-                <tr>
-                  <th>車牌號碼</th>
-                  <th>類型</th>
-                  <th>更新時間</th>
-                  <th>距離</th>
-                  <th>狀態</th>
-                </tr>
-              </thead>
-              <tbody id="truckTableBody">
-                <tr>
-                  <td colspan="5" style="text-align: center; color: var(--text-muted);">等待資料載入...</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </section>
-      </main>
+  <!-- Truck Cards Carousel (Horizontal Scroll) -->
+  <div class="truck-carousel" id="truckCarousel">
+    <!-- Initial loading card -->
+    <div class="truck-card glass-panel empty-state">
+      <div class="radar-spinner"></div>
+      <p>雷達掃描中，尋找附近垃圾車...</p>
     </div>
   </div>
 
-  <!-- Audio elements for alerts -->
-  <audio id="alertSound" src="https://assets.mixkit.co/active_storage/sfx/2869/2869-84.wav" preload="auto"></audio>
+  <!-- Settings Modal Overlay -->
+  <div class="modal-overlay" id="settingsModal">
+    <div class="modal-content glass-panel">
+      <div class="modal-header">
+        <h2>雷達警報設定</h2>
+        <button class="close-btn" id="closeSettingsBtn">
+          <svg viewBox="0 0 24 24" width="24" height="24" stroke="currentColor" stroke-width="2" fill="none"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+      
+      <div class="modal-body">
+        <!-- Hidden inputs -->
+        <input type="hidden" id="myUserIdInput">
+        <input type="hidden" id="alertLat">
+        <input type="hidden" id="alertLng">
+        <input type="hidden" id="homeLat">
+        <input type="hidden" id="homeLng">
 
-  <!-- Leaflet Map JS -->
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-  <!-- Main Script -->
+        <div class="settings-section">
+          <div class="form-group">
+            <label>📍 警報點（拖曳藍點、用 GPS、輸入地址，或直接貼座標，垃圾車靠近「這個點」才會警報）</label>
+            <div class="form-row">
+              <input type="text" id="alertAddressInput" placeholder="輸入地址，例如：礁溪路一段1號">
+              <button id="searchAlertAddressBtn" class="btn btn-outline">搜尋</button>
+            </div>
+            <div class="form-row">
+              <input type="text" id="alertCoordInput" placeholder="貼上座標，例如：24.7841892, 121.7610684">
+              <button id="applyAlertCoordBtn" class="btn btn-outline">套用</button>
+            </div>
+            <button id="setAlertHereBtn" class="btn btn-outline" style="width: 100%;">用目前 GPS 設定警報點</button>
+          </div>
+          <div class="form-group">
+            <label>🏠 住家位置（僅供地圖參考標示，跟警報點分開設定）</label>
+            <div class="form-row">
+              <input type="text" id="homeAddressInput" placeholder="輸入地址，例如：礁溪路一段1號">
+              <button id="searchHomeAddressBtn" class="btn btn-outline">搜尋</button>
+            </div>
+            <div class="form-row">
+              <input type="text" id="homeCoordInput" placeholder="貼上座標，例如：24.7841892, 121.7610684">
+              <button id="applyHomeCoordBtn" class="btn btn-outline">套用</button>
+            </div>
+            <button id="setHomeHereBtn" class="btn btn-outline" style="width: 100%;">用目前 GPS 設定住家位置</button>
+          </div>
+          <div class="form-group">
+            <label>警報半徑 (距離小於幾公尺觸發)</label>
+            <div class="range-slider-container" style="display: flex; gap: 1rem; align-items: center;">
+              <input type="range" id="alertRadiusSlider" min="50" max="1000" step="50" value="200" style="flex: 1;">
+              <div class="range-value" style="font-weight: bold; width: 50px; text-align: right;"><span id="alertRadiusVal">200</span>m</div>
+            </div>
+            <input type="hidden" id="alertRadius" value="200">
+          </div>
+          
+          <div class="form-row">
+            <div class="form-group">
+              <label>時間過濾 (此時間後才叫)</label>
+              <input type="time" id="alertAfterTime" value="00:00">
+            </div>
+            <div class="form-group">
+              <label>街道過濾 (可選)</label>
+              <input type="text" id="streetFilter" placeholder="例如：礁溪路">
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="btn-group" style="flex-direction: column; gap: 8px;">
+            <button id="testLineMapBtn" class="btn btn-primary" style="width: 100%;">💬 測試發送 LINE 警報</button>
+            <button id="testEtaBtn" class="btn btn-outline" style="width: 100%;">🧪 模擬測試：垃圾車靠近 (ETA)</button>
+          </div>
+        </div>
+        
+        <!-- Logs (Compact) -->
+        <div class="settings-section log-section">
+          <h3>系統日誌</h3>
+          <div class="alert-list" id="alertList">
+            <div class="empty-log">尚無系統訊息</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
