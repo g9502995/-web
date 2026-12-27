@@ -86,49 +86,146 @@ const MAP_STYLES = {
 };
 const MAP_STYLE_ORDER = ['dark', 'light', 'satellite'];
 
-// Same anti-jitter trend logic as server.js's updateTruckTrend — kept in sync so the UI
-// badge ("已進入範圍" vs "監控中") matches what actually triggers the LINE alert server-side,
-// instead of flagging every truck that merely isn't retreating.
+// Same 5-layer precision approach logic as server.js — kept in sync so the UI badges
+// match what actually triggers the LINE alert server-side.
 const TREND_WINDOW = 3;
+const STALE_DATA_MAX_AGE_MS = 2 * 60 * 1000;
+const MIN_COLLECT_SPEED_KMH = 2;
+const MAX_COLLECT_SPEED_KMH = 25;
+const MAX_PLAUSIBLE_STEP_MPS = 25;
+const MIN_NET_MOVE_M = 15;
 const MIN_APPROACH_DROP_M = 15;
 const MIN_LEAVE_RISE_M = 15;
-const MAX_PLAUSIBLE_SPEED_MPS = 15;
+const MAX_MOVE_ANGLE_DEG = 60;
+const MAX_DIRECT_ANGLE_DEG = 75;
+const DUAL_POINT_MIN_SEP_M = 30;
 
-function updateTruckTrend(history, key, distance, nowMs) {
+function getBearing(lat1, lon1, lat2, lon2) {
+  const phi1 = lat1 * Math.PI / 180;
+  const phi2 = lat2 * Math.PI / 180;
+  const deltaLambda = (lon2 - lon1) * Math.PI / 180;
+  const y = Math.sin(deltaLambda) * Math.cos(phi2);
+  const x = Math.cos(phi1) * Math.sin(phi2) -
+            Math.sin(phi1) * Math.cos(phi2) * Math.cos(deltaLambda);
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+
+function angleDiffDeg(a, b) {
+  return Math.abs((a - b + 540) % 360 - 180);
+}
+
+function parseTaiwanTime(dtimeStr) {
+  if (!dtimeStr || typeof dtimeStr !== 'string') return NaN;
+  const m = dtimeStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/);
+  if (!m) return NaN;
+  return Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}+08:00`);
+}
+
+function updateTruckTrend(history, key, sample) {
+  const {
+    lat, lng, distance, homeDistance, heading,
+    gpsTimeMs, nowMs,
+    alertLat, alertLng, homeLat, homeLng,
+    alertRadius = 200
+  } = sample;
+
+  const empty = (reason, extra = {}) => ({
+    isApproaching: false,
+    isLeaving: false,
+    isStale: false,
+    isTooFast: false,
+    speedKmh: 0,
+    etaMsg: '',
+    reason,
+    ...extra
+  });
+
+  const effectiveTimeMs = Number.isFinite(gpsTimeMs) ? gpsTimeMs : nowMs;
+  if (Number.isFinite(gpsTimeMs) && (nowMs - gpsTimeMs) > STALE_DATA_MAX_AGE_MS) {
+    return empty('stale', { isStale: true, etaMsg: '訊號已過期' });
+  }
+
   if (!history[key]) history[key] = [];
   const samples = history[key];
 
-  if (samples.length > 0) {
-    const prev = samples[samples.length - 1];
-    const dt = (nowMs - prev.time) / 1000;
-    if (dt > 0 && Math.abs(prev.distance - distance) / dt > MAX_PLAUSIBLE_SPEED_MPS) {
-      history[key] = [{ distance, time: nowMs }];
-      return { isApproaching: false, isLeaving: false, etaMsg: '' };
+  const prev = samples.length > 0 ? samples[samples.length - 1] : null;
+  if (!prev || effectiveTimeMs > prev.gpsTimeMs) {
+    if (prev) {
+      const dt = (effectiveTimeMs - prev.gpsTimeMs) / 1000;
+      const stepMoveM = getDistance(prev.lat, prev.lng, lat, lng);
+      if (dt > 0 && (stepMoveM / dt) > MAX_PLAUSIBLE_STEP_MPS) {
+        history[key] = [{ lat, lng, distance, homeDistance, heading, gpsTimeMs: effectiveTimeMs }];
+        return empty('gps_glitch');
+      }
     }
+    samples.push({ lat, lng, distance, homeDistance, heading, gpsTimeMs: effectiveTimeMs });
+    if (samples.length > TREND_WINDOW) samples.shift();
   }
 
-  samples.push({ distance, time: nowMs });
-  if (samples.length > TREND_WINDOW) samples.shift();
-
-  if (samples.length < TREND_WINDOW) return { isApproaching: false, isLeaving: false, etaMsg: '' };
+  if (samples.length < TREND_WINDOW) return empty('warming_up');
 
   const oldest = samples[0];
   const newest = samples[samples.length - 1];
-  const timeDiffSec = (newest.time - oldest.time) / 1000;
-  if (timeDiffSec <= 0) return { isApproaching: false, isLeaving: false, etaMsg: '' };
+  const prevSample = samples[samples.length - 2];
+  const timeDiffSec = (newest.gpsTimeMs - oldest.gpsTimeMs) / 1000;
+  if (timeDiffSec <= 0) return empty('no_time_diff');
 
   const distDiff = oldest.distance - newest.distance;
-  const speed = distDiff / timeDiffSec;
-  const isLeaving = distDiff <= -MIN_LEAVE_RISE_M;
-  const isApproaching = !isLeaving && distDiff >= MIN_APPROACH_DROP_M && speed > 0.3;
+  const netMoveM = getDistance(oldest.lat, oldest.lng, newest.lat, newest.lng);
+  const speedKmh = (netMoveM / timeDiffSec) * 3.6;
 
-  let etaMsg = '行駛中';
-  if (isApproaching) {
-    const etaMin = Math.ceil((newest.distance / speed) / 60);
-    etaMsg = `預計 ${etaMin} 分鐘抵達`;
+  if (distDiff <= -MIN_LEAVE_RISE_M) {
+    return empty('leaving', { isLeaving: true, speedKmh, etaMsg: '正在駛離' });
+  }
+  if (netMoveM < MIN_NET_MOVE_M || speedKmh < MIN_COLLECT_SPEED_KMH) {
+    return empty('idle_or_jitter', { speedKmh, etaMsg: '緩慢移動 / 停等中' });
+  }
+  if (speedKmh > MAX_COLLECT_SPEED_KMH) {
+    return empty('too_fast', { isTooFast: true, speedKmh, etaMsg: `快速路過 (${speedKmh.toFixed(0)} km/h)` });
+  }
+  if (distDiff < MIN_APPROACH_DROP_M || (prevSample.distance - newest.distance) < -5) {
+    return empty('not_converging', { speedKmh, etaMsg: `行駛中 (${speedKmh.toFixed(0)} km/h)` });
   }
 
-  return { isApproaching, isLeaving, etaMsg };
+  const moveBearing = getBearing(oldest.lat, oldest.lng, newest.lat, newest.lng);
+  const bearingToAlert = getBearing(newest.lat, newest.lng, alertLat, alertLng);
+  const moveAngleDiff = angleDiffDeg(moveBearing, bearingToAlert);
+  const hasDirect = Number.isFinite(newest.heading) && newest.heading >= 0 && newest.heading <= 360;
+  const directAngleDiff = hasDirect ? angleDiffDeg(newest.heading, bearingToAlert) : moveAngleDiff;
+
+  if (moveAngleDiff > MAX_MOVE_ANGLE_DEG || directAngleDiff > MAX_DIRECT_ANGLE_DEG) {
+    return empty('wrong_heading', { speedKmh, etaMsg: `非朝向此處 (${speedKmh.toFixed(0)} km/h)` });
+  }
+
+  const cpaDistance = newest.distance * Math.sin(moveAngleDiff * Math.PI / 180);
+  const maxCpa = Math.max(alertRadius * 0.6, 80);
+  if (cpaDistance > maxCpa) {
+    return empty('parallel_road', { speedKmh, etaMsg: `鄰近道路經過 (${speedKmh.toFixed(0)} km/h)` });
+  }
+
+  if (Number.isFinite(homeLat) && Number.isFinite(homeLng)) {
+    const alertHomeSep = getDistance(alertLat, alertLng, homeLat, homeLng);
+    if (alertHomeSep > DUAL_POINT_MIN_SEP_M && Number.isFinite(oldest.homeDistance) && Number.isFinite(newest.homeDistance)) {
+      const homeDistDiff = oldest.homeDistance - newest.homeDistance;
+      const bearingToHome = getBearing(newest.lat, newest.lng, homeLat, homeLng);
+      const homeAngleDiff = angleDiffDeg(moveBearing, bearingToHome);
+      if (homeDistDiff < 10 || homeAngleDiff > 70) {
+        return empty('not_heading_home', { speedKmh, etaMsg: `非開往住家 (${speedKmh.toFixed(0)} km/h)` });
+      }
+    }
+  }
+
+  const radialSpeedMps = Math.max(distDiff / timeDiffSec, 0.5);
+  const etaMin = Math.max(1, Math.ceil((newest.distance / radialSpeedMps) / 60));
+  return {
+    isApproaching: true,
+    isLeaving: false,
+    isStale: false,
+    isTooFast: false,
+    speedKmh,
+    etaMsg: `預計 ${etaMin} 分鐘抵達 (${speedKmh.toFixed(0)} km/h)`,
+    reason: 'approaching'
+  };
 }
 
 // === INIT ===
@@ -536,25 +633,34 @@ function focusTruck(plate, lat, lng) {
 }
 
 function updateTrucks(data) {
+  const nowMs = Date.now();
   const validTrucks = (data || [])
     .map(truck => {
       const lat = parseFloat(truck.Log_GISY);
       const lng = parseFloat(truck.Log_GISX);
       if (isNaN(lat) || isNaN(lng)) return null;
       const distance = getDistance(userConfig.alertCoords[0], userConfig.alertCoords[1], lat, lng);
+      const homeDistance = getDistance(userConfig.homeCoords[0], userConfig.homeCoords[1], lat, lng);
+      const gpsTimeMs = parseTaiwanTime(truck.Log_DTime);
+      const isStale = Number.isFinite(gpsTimeMs) && (nowMs - gpsTimeMs) > STALE_DATA_MAX_AGE_MS;
       return {
         plate: truck.Car_Number,
         style: truck.Car_Style || '垃圾車',
         lat,
         lng,
+        heading: parseFloat(truck.Log_Direct),
         time: truck.Log_DTime || '',
-        distance
+        gpsTimeMs,
+        isStale,
+        distance,
+        homeDistance
       };
     })
     .filter(Boolean)
-    .sort((a, b) => a.distance - b.distance);
+    // Live trucks sorted nearest-first; stale/offline trucks pushed to the end
+    .sort((a, b) => (Number(a.isStale) - Number(b.isStale)) || (a.distance - b.distance));
 
-  lastTruckCount = validTrucks.length;
+  lastTruckCount = validTrucks.filter(t => !t.isStale).length;
 
   // Remove markers for trucks no longer present
   const activePlates = new Set(validTrucks.map(t => t.plate));
@@ -574,34 +680,45 @@ function updateTrucks(data) {
   }
 
   const prevScrollLeft = truckCarousel.scrollLeft;
-  const nowMs = Date.now();
   let html = '';
 
   validTrucks.forEach(truck => {
-    const { plate, style, lat, lng, time, distance } = truck;
+    const { plate, style, lat, lng, heading, time, gpsTimeMs, distance, homeDistance } = truck;
 
-    // ETA & Direction tracking — same rolling-window trend logic as server.js, so the
-    // badge shown here matches what actually triggers (or doesn't trigger) the LINE alert.
-    const { isApproaching, isLeaving, etaMsg: trendEtaMsg } = updateTruckTrend(truckHistory, plate, distance, nowMs);
-    const etaMsg = trendEtaMsg || (isLeaving ? '正在駛離' : '行駛中');
+    const trend = updateTruckTrend(truckHistory, plate, {
+      lat,
+      lng,
+      distance,
+      homeDistance,
+      heading,
+      gpsTimeMs,
+      nowMs,
+      alertLat: userConfig.alertCoords[0],
+      alertLng: userConfig.alertCoords[1],
+      homeLat: userConfig.homeCoords[0],
+      homeLng: userConfig.homeCoords[1],
+      alertRadius: userConfig.alertRadius
+    });
+    const { isApproaching, isLeaving, isStale, isTooFast, etaMsg: trendEtaMsg } = trend;
+    const etaMsg = trendEtaMsg || '行駛中';
     let statusLabel = '監控中';
 
     let progress = Math.min(100, Math.max(0, (userConfig.alertRadius / Math.max(distance, 1)) * 100));
     if (distance <= userConfig.alertRadius) progress = 100;
 
-    // "Danger" (about to alert) requires a confirmed approach, not merely "hasn't retreated" —
-    // idling or wandering nearby no longer lights this up.
-    const isDanger = distance <= userConfig.alertRadius && isApproaching;
-    const badgeClass = isLeaving ? 'safe' : (isDanger ? 'danger' : (isApproaching ? 'approaching' : 'safe'));
+    const isDanger = !isStale && distance <= userConfig.alertRadius && isApproaching;
+    const badgeClass = (isStale || isLeaving || isTooFast) ? 'safe' : (isDanger ? 'danger' : (isApproaching ? 'approaching' : 'safe'));
 
-    if (isLeaving) statusLabel = '已駛離';
+    if (isStale) statusLabel = '訊號過期';
+    else if (isLeaving) statusLabel = '已駛離';
+    else if (isTooFast) statusLabel = '高速路過';
     else if (isDanger) statusLabel = '已進入範圍';
     else if (isApproaching) statusLabel = '靠近中';
 
     const cardClasses = `truck-card glass-panel${selectedPlate === plate ? ' selected' : ''}`;
     const cardStyle = isDanger
       ? 'border-color: var(--danger); box-shadow: 0 0 20px var(--danger-glow);'
-      : (isLeaving ? 'opacity: 0.65;' : '');
+      : ((isStale || isLeaving) ? 'opacity: 0.55;' : '');
 
     // Build Card
     html += `
@@ -616,16 +733,16 @@ function updateTrucks(data) {
         </div>
         <div class="distance-text" style="color: ${isDanger ? 'var(--danger)' : (isApproaching ? '#93c5fd' : 'var(--text-secondary)')}">${formatDistance(distance)}</div>
         <div class="distance-bar-container">
-          <div class="distance-bar" style="width: ${progress}%; ${isDanger ? 'background: var(--danger);' : (isLeaving ? 'background: var(--text-muted);' : '')}"></div>
+          <div class="distance-bar" style="width: ${progress}%; ${isDanger ? 'background: var(--danger);' : ((isStale || isLeaving) ? 'background: var(--text-muted);' : '')}"></div>
         </div>
       </div>
     `;
 
     // Update or create map marker in-place (avoids flickering & preserves open tooltips)
-    const iconColor = isLeaving ? '#64748b' : (isDanger ? '#ef4444' : (isApproaching ? '#3b82f6' : '#cbd5e1'));
+    const iconColor = (isStale || isLeaving) ? '#64748b' : (isDanger ? '#ef4444' : (isApproaching ? '#3b82f6' : '#cbd5e1'));
     const truckIcon = L.divIcon({
       className: 'custom-truck-icon',
-      html: `<div style="font-size: 20px; filter: drop-shadow(0 0 6px ${iconColor});">🚛</div>`,
+      html: `<div style="font-size: 20px; opacity: ${isStale ? 0.4 : 1}; filter: drop-shadow(0 0 6px ${iconColor});">🚛</div>`,
       iconSize: [24, 24],
       iconAnchor: [12, 12]
     });

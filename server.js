@@ -158,49 +158,77 @@ app.post('/api/test-line-map', async (req, res) => {
 app.post('/api/test-eta-simulation', async (req, res) => {
   const { userId, lat, lng } = req.body;
   if (!userId || !lat || !lng) return res.status(400).json({ error: 'Missing data' });
-  
+
   res.json({ success: true, message: 'Simulation started' });
 
-  // Simulate a truck moving towards the user
+  // Simulate a truck moving towards the user at ~14 km/h (~3.9 m/s)
   const plate = 'TEST-5566';
   const style = '模擬垃圾車';
-  const startLat = parseFloat(lat) + 0.003; // ~330 meters away
-  const startLng = parseFloat(lng) + 0.003;
+  const targetLat = parseFloat(lat);
+  const targetLng = parseFloat(lng);
 
-  // Step 1: Initial position (distance ~470m)
-  let fakeDistance = getDistance(parseFloat(lat), parseFloat(lng), startLat, startLng);
   if (!userTruckHistory[userId]) userTruckHistory[userId] = {};
   const simNow = Date.now();
-  // Seed the same rolling-window shape updateTruckTrend expects (TREND_WINDOW samples),
-  // otherwise this test path and the real polling path disagree on history[key]'s shape.
-  userTruckHistory[userId][plate] = Array.from({ length: TREND_WINDOW - 1 }, (_, i) => ({
-    distance: fakeDistance,
-    time: simNow - (TREND_WINDOW - 1 - i) * 10000
-  }));
-  console.log(`[SIMULATION] Step 1: Truck at ${fakeDistance}m`);
+  const headingToTarget = getBearing(targetLat + 0.0022, targetLng, targetLat, targetLng);
 
-  // Step 2: 10 seconds later, truck moved closer
+  // Seed TREND_WINDOW - 1 prior samples moving south toward targetLat at ~40m per 10s (~14.4 km/h)
+  userTruckHistory[userId][plate] = [
+    {
+      lat: targetLat + 0.0022,
+      lng: targetLng,
+      distance: getDistance(targetLat, targetLng, targetLat + 0.0022, targetLng),
+      homeDistance: getDistance(targetLat, targetLng, targetLat + 0.0022, targetLng),
+      heading: headingToTarget,
+      gpsTimeMs: simNow - 20000,
+      recordedAtMs: simNow - 20000
+    },
+    {
+      lat: targetLat + 0.0018,
+      lng: targetLng,
+      distance: getDistance(targetLat, targetLng, targetLat + 0.0018, targetLng),
+      homeDistance: getDistance(targetLat, targetLng, targetLat + 0.0018, targetLng),
+      heading: headingToTarget,
+      gpsTimeMs: simNow - 10000,
+      recordedAtMs: simNow - 10000
+    }
+  ];
+  console.log(`[SIMULATION] Step 1: Truck seeded approaching from ~245m`);
+
+  // Step 2: 10 seconds later, truck moved to ~155m (inside 200m alert radius)
   setTimeout(async () => {
-    fakeDistance = 150; // moved to 150m (inside 200m alert radius)
-    const { isApproaching, isLeaving, etaMsg } = updateTruckTrend(
-      userTruckHistory[userId], plate, fakeDistance, Date.now()
-    );
+    const finalLat = targetLat + 0.0014;
+    const finalLng = targetLng;
+    const finalDist = getDistance(targetLat, targetLng, finalLat, finalLng);
+    const now = Date.now();
+    const result = updateTruckTrend(userTruckHistory[userId], plate, {
+      lat: finalLat,
+      lng: finalLng,
+      distance: finalDist,
+      homeDistance: finalDist,
+      heading: headingToTarget,
+      gpsTimeMs: now,
+      nowMs: now,
+      alertLat: targetLat,
+      alertLng: targetLng,
+      homeLat: targetLat,
+      homeLng: targetLng,
+      alertRadius: 200
+    });
 
-    // Send Alert
-    if (lineBotClient && isApproaching) {
+    if (lineBotClient && result.isApproaching) {
       try {
         await lineBotClient.pushMessage(userId, {
           type: 'text',
-          text: `🚛 ${style} (${plate}) 正在靠近！\n📍 距離您 ${fakeDistance}公尺${etaMsg}\n\n(這是一則 ETA 模擬測試)`
+          text: `🚛 ${style} (${plate}) 正在靠近！\n📍 距離您 ${finalDist}公尺${result.etaMsg}\n\n(這是一則 ETA 模擬測試)`
         });
-        console.log(`[SIMULATION] Step 2: Alert sent! ETA Msg: ${etaMsg}`);
+        console.log(`[SIMULATION] Step 2: Alert sent! Speed=${result.speedKmh.toFixed(1)} km/h`);
       } catch (err) {
         console.error('[SIMULATION] Line error:', err);
       }
     } else {
-      console.log(`[SIMULATION] Step 2: No alert (isApproaching=${isApproaching}, isLeaving=${isLeaving})`);
+      console.log(`[SIMULATION] Step 2: No alert (reason=${result.reason})`);
     }
-  }, 10000); // 10 seconds later
+  }, 10000);
 });
 
 // Fetch truck data from upstream API (with short-TTL cache + in-flight deduplication)
@@ -436,61 +464,179 @@ app.get('/api/geocode', async (req, res) => {
   }
 });
 
+// Helper: Calculate compass bearing (0-360 deg, 0=North, 90=East) from point 1 to point 2
+function getBearing(lat1, lon1, lat2, lon2) {
+  const phi1 = lat1 * Math.PI / 180;
+  const phi2 = lat2 * Math.PI / 180;
+  const deltaLambda = (lon2 - lon1) * Math.PI / 180;
+  const y = Math.sin(deltaLambda) * Math.cos(phi2);
+  const x = Math.cos(phi1) * Math.sin(phi2) -
+            Math.sin(phi1) * Math.cos(phi2) * Math.cos(deltaLambda);
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+
+// Helper: Smallest angular difference between two headings (0-180 deg)
+function angleDiffDeg(a, b) {
+  const diff = Math.abs((a - b + 540) % 360 - 180);
+  return diff;
+}
+
+// Helper: Parse Taiwan timestamp "YYYY-MM-DD HH:mm:ss" as UTC+8 epoch ms
+function parseTaiwanTime(dtimeStr) {
+  if (!dtimeStr || typeof dtimeStr !== 'string') return NaN;
+  const m = dtimeStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/);
+  if (!m) return NaN;
+  return Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}+08:00`);
+}
+
 // Server-side proximity polling — runs independently of any open browser tab.
 // Cooldowns are kept in memory per (user, plate) pair; they reset if the process restarts.
 const alertCooldowns = {};
-const userTruckHistory = {}; // { userId: { plate: [{ distance, time }, ...] } } — rolling window, oldest first
-const servedTruckDates = {}; // { userId: { plate: 'YYYY-MM-DD' } } — once alerted, suppress re-alerts same day (e.g. truck passing again on its way back)
+const userTruckHistory = {}; // { userId: { plate: [{ lat, lng, distance, homeDistance, heading, gpsTimeMs, recordedAtMs }, ...] } }
+const servedTruckDates = {}; // { userId: { plate: 'YYYY-MM-DD' } } — once alerted, suppress re-alerts same day
 const ALERT_COOLDOWN_MS = 3 * 60 * 1000;
 
-// GPS on these trucks jitters ~5-15m even standing still, so a single 10s sample pair
-// is not enough to tell "approaching" from noise. We keep a short rolling window and
-// only call it approaching/leaving once the net change across the window is large
-// enough to not plausibly be jitter, and cap the implied speed to reject GPS glitches.
-const TREND_WINDOW = 3;               // samples kept per truck
-const MIN_APPROACH_DROP_M = 15;       // net distance drop across the window to call it "approaching"
-const MIN_LEAVE_RISE_M = 15;          // net distance rise across the window to call it "leaving"
-const MAX_PLAUSIBLE_SPEED_MPS = 15;   // ~54 km/h; anything faster in a neighborhood is a GPS glitch, not the truck
+// 5-Layer Precision Approach Detection thresholds:
+// 1. Freshness: ignore trucks whose Log_DTime is older than 2 minutes
+// 2. Speed: real 2D ground speed must be in 2 ~ 25 km/h (collecting garbage, not idling or speeding past)
+// 3. Heading: trajectory bearing <= 60 deg & Log_Direct <= 75 deg toward target
+// 4. CPA: projected closest point of approach <= max(alertRadius * 0.6, 80m)
+// 5. Dual-point lock: if home != alert (> 30m), truck must also be heading toward home
+const TREND_WINDOW = 3;
+const STALE_DATA_MAX_AGE_MS = 2 * 60 * 1000;
+const MIN_COLLECT_SPEED_KMH = 2;
+const MAX_COLLECT_SPEED_KMH = 25;
+const MAX_PLAUSIBLE_STEP_MPS = 25;   // ~90 km/h; anything faster between two pings is a GPS glitch
+const MIN_NET_MOVE_M = 15;           // real 2D displacement across window to rule out GPS jitter
+const MIN_APPROACH_DROP_M = 15;      // net distance drop to alert point across window
+const MIN_LEAVE_RISE_M = 15;         // net distance rise across window to call it "leaving"
+const MAX_MOVE_ANGLE_DEG = 60;       // max angle between 2D movement vector and target
+const MAX_DIRECT_ANGLE_DEG = 75;     // max angle between API Log_Direct and target
+const DUAL_POINT_MIN_SEP_M = 30;     // home & alert considered distinct if > 30m apart
 
-function updateTruckTrend(history, key, distance, nowMs) {
+function updateTruckTrend(history, key, sample) {
+  const {
+    lat, lng, distance, homeDistance, heading,
+    gpsTimeMs, nowMs,
+    alertLat, alertLng, homeLat, homeLng,
+    alertRadius = 200
+  } = sample;
+
+  const empty = (reason, extra = {}) => ({
+    isApproaching: false,
+    isLeaving: false,
+    isStale: false,
+    isTooFast: false,
+    speedKmh: 0,
+    etaMsg: '',
+    reason,
+    ...extra
+  });
+
+  // Layer 1: Freshness check using real GPS timestamp (Log_DTime)
+  const effectiveTimeMs = Number.isFinite(gpsTimeMs) ? gpsTimeMs : nowMs;
+  if (Number.isFinite(gpsTimeMs) && (nowMs - gpsTimeMs) > STALE_DATA_MAX_AGE_MS) {
+    return empty('stale', { isStale: true });
+  }
+
   if (!history[key]) history[key] = [];
   const samples = history[key];
 
-  if (samples.length > 0) {
-    const prev = samples[samples.length - 1];
-    const dt = (nowMs - prev.time) / 1000;
-    if (dt > 0 && Math.abs(prev.distance - distance) / dt > MAX_PLAUSIBLE_SPEED_MPS) {
-      // Implausible GPS jump — drop the whole window rather than let a glitch poison the trend.
-      history[key] = [{ distance, time: nowMs }];
-      return { isApproaching: false, isLeaving: false, etaMsg: '', speedMps: 0 };
+  // Only push when GPS timestamp actually advances (prevents duplicate pings from poisoning speed)
+  const prev = samples.length > 0 ? samples[samples.length - 1] : null;
+  if (!prev || effectiveTimeMs > prev.gpsTimeMs) {
+    if (prev) {
+      const dt = (effectiveTimeMs - prev.gpsTimeMs) / 1000;
+      const stepMoveM = getDistance(prev.lat, prev.lng, lat, lng);
+      if (dt > 0 && (stepMoveM / dt) > MAX_PLAUSIBLE_STEP_MPS) {
+        // Implausible GPS teleport — reset window
+        history[key] = [{ lat, lng, distance, homeDistance, heading, gpsTimeMs: effectiveTimeMs, recordedAtMs: nowMs }];
+        return empty('gps_glitch');
+      }
     }
+    samples.push({ lat, lng, distance, homeDistance, heading, gpsTimeMs: effectiveTimeMs, recordedAtMs: nowMs });
+    if (samples.length > TREND_WINDOW) samples.shift();
   }
 
-  samples.push({ distance, time: nowMs });
-  if (samples.length > TREND_WINDOW) samples.shift();
-
   if (samples.length < TREND_WINDOW) {
-    return { isApproaching: false, isLeaving: false, etaMsg: '', speedMps: 0 };
+    return empty('warming_up');
   }
 
   const oldest = samples[0];
   const newest = samples[samples.length - 1];
-  const timeDiffSec = (newest.time - oldest.time) / 1000;
-  if (timeDiffSec <= 0) return { isApproaching: false, isLeaving: false, etaMsg: '', speedMps: 0 };
+  const prevSample = samples[samples.length - 2];
+  const timeDiffSec = (newest.gpsTimeMs - oldest.gpsTimeMs) / 1000;
+  if (timeDiffSec <= 0) return empty('no_time_diff');
 
-  const distDiff = oldest.distance - newest.distance; // positive = net approach across the window
-  const speed = distDiff / timeDiffSec;
+  const distDiff = oldest.distance - newest.distance; // positive = closer to alert point
+  const netMoveM = getDistance(oldest.lat, oldest.lng, newest.lat, newest.lng);
+  const speedMps = netMoveM / timeDiffSec;
+  const speedKmh = speedMps * 3.6;
 
+  // Check if clearly leaving
   const isLeaving = distDiff <= -MIN_LEAVE_RISE_M;
-  const isApproaching = !isLeaving && distDiff >= MIN_APPROACH_DROP_M && speed > 0.3;
-
-  let etaMsg = '';
-  if (isApproaching) {
-    const etaMin = Math.ceil((newest.distance / speed) / 60);
-    etaMsg = `\n⏱️ 預估 ${etaMin} 分鐘後抵達 (時速約 ${(speed * 3.6).toFixed(1)} km/h)`;
+  if (isLeaving) {
+    return empty('leaving', { isLeaving: true, speedKmh });
   }
 
-  return { isApproaching, isLeaving, etaMsg, speedMps: speed };
+  // Layer 2: Real 2D speed filter (2 ~ 25 km/h) + minimum displacement
+  if (netMoveM < MIN_NET_MOVE_M || speedKmh < MIN_COLLECT_SPEED_KMH) {
+    return empty('idle_or_jitter', { speedKmh });
+  }
+  if (speedKmh > MAX_COLLECT_SPEED_KMH) {
+    return empty('too_fast', { isTooFast: true, speedKmh });
+  }
+
+  // Must actually be converging on alert point (and not retreating on the latest step)
+  if (distDiff < MIN_APPROACH_DROP_M || (prevSample.distance - newest.distance) < -5) {
+    return empty('not_converging', { speedKmh });
+  }
+
+  // Layer 3: Heading alignment (2D movement bearing + API Log_Direct)
+  const moveBearing = getBearing(oldest.lat, oldest.lng, newest.lat, newest.lng);
+  const bearingToAlert = getBearing(newest.lat, newest.lng, alertLat, alertLng);
+  const moveAngleDiff = angleDiffDeg(moveBearing, bearingToAlert);
+  const hasDirect = Number.isFinite(newest.heading) && newest.heading >= 0 && newest.heading <= 360;
+  const directAngleDiff = hasDirect ? angleDiffDeg(newest.heading, bearingToAlert) : moveAngleDiff;
+
+  if (moveAngleDiff > MAX_MOVE_ANGLE_DEG || directAngleDiff > MAX_DIRECT_ANGLE_DEG) {
+    return empty('wrong_heading', { speedKmh });
+  }
+
+  // Layer 4: CPA (Closest Point of Approach) — filter parallel-road pass-bys
+  const cpaDistance = newest.distance * Math.sin(moveAngleDiff * Math.PI / 180);
+  const maxCpa = Math.max(alertRadius * 0.6, 80);
+  if (cpaDistance > maxCpa) {
+    return empty('parallel_road', { speedKmh });
+  }
+
+  // Layer 5: Dual-point direction lock (if home is set separately from alert point)
+  if (Number.isFinite(homeLat) && Number.isFinite(homeLng)) {
+    const alertHomeSep = getDistance(alertLat, alertLng, homeLat, homeLng);
+    if (alertHomeSep > DUAL_POINT_MIN_SEP_M && Number.isFinite(oldest.homeDistance) && Number.isFinite(newest.homeDistance)) {
+      const homeDistDiff = oldest.homeDistance - newest.homeDistance;
+      const bearingToHome = getBearing(newest.lat, newest.lng, homeLat, homeLng);
+      const homeAngleDiff = angleDiffDeg(moveBearing, bearingToHome);
+      if (homeDistDiff < 10 || homeAngleDiff > 70) {
+        return empty('not_heading_home', { speedKmh });
+      }
+    }
+  }
+
+  const radialSpeedMps = Math.max(distDiff / timeDiffSec, 0.5);
+  const etaMin = Math.max(1, Math.ceil((newest.distance / radialSpeedMps) / 60));
+  const etaMsg = `\n⏱️ 預估 ${etaMin} 分鐘抵達 (時速約 ${speedKmh.toFixed(1)} km/h)`;
+
+  return {
+    isApproaching: true,
+    isLeaving: false,
+    isStale: false,
+    isTooFast: false,
+    speedKmh,
+    etaMin,
+    etaMsg,
+    reason: 'approaching'
+  };
 }
 
 function todayStr() {
@@ -535,12 +681,31 @@ async function checkTruckProximity() {
       const trackRange = Math.max(userConfig.alertRadius * 3, 1500);
       if (distance > trackRange) continue;
 
-      // Record trend BEFORE checking alertRadius so approaching trucks are recognized
-      // the instant they cross into alertRadius, instead of waiting 20-30s for TREND_WINDOW.
+      const homeLat = Number.isFinite(parseFloat(userConfig.homeLat)) ? parseFloat(userConfig.homeLat) : userConfig.alertLat;
+      const homeLng = Number.isFinite(parseFloat(userConfig.homeLng)) ? parseFloat(userConfig.homeLng) : userConfig.alertLng;
+      const homeDistance = getDistance(homeLat, homeLng, lat, lng);
+      const heading = parseFloat(truck.Log_Direct);
+      const gpsTimeMs = parseTaiwanTime(truck.Log_DTime);
+
+      // Record 5-layer precision trend BEFORE checking alertRadius so approaching trucks
+      // are recognized immediately upon crossing into alertRadius.
       if (!userTruckHistory[userId]) userTruckHistory[userId] = {};
       const history = userTruckHistory[userId];
       const nowMs = Date.now();
-      const { isApproaching, etaMsg } = updateTruckTrend(history, plate, distance, nowMs);
+      const { isApproaching, etaMsg } = updateTruckTrend(history, plate, {
+        lat,
+        lng,
+        distance,
+        homeDistance,
+        heading,
+        gpsTimeMs,
+        nowMs,
+        alertLat: userConfig.alertLat,
+        alertLng: userConfig.alertLng,
+        homeLat,
+        homeLng,
+        alertRadius: userConfig.alertRadius
+      });
 
       if (distance > userConfig.alertRadius) continue;
 
